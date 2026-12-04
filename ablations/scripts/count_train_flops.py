@@ -14,7 +14,7 @@ checkpoints come from an older codebase whose config does not load here.
 run one case per process (the two codebases register clashing resolvers):
   python scripts/count_train_flops.py --case dbtm_base --out flops_dbtm_base.json
 cases: dbtm_base dbtm_transport_off dbtm_selfdistill flm_teacher fmlm_student
-       mdlm (config from the 4w3P follow-up mdlm smoke run)
+       mdlm (LM1B masked-diffusion run)
        fmlm_plus (posterior-refinement repo, lm1b, length 128, from-scratch owt recipe)
 """
 import argparse

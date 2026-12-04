@@ -7,7 +7,7 @@ sampling.* key (refinement_threshold, refinement_fresh_noise,
 refinement_order, refinement_no_floor).
 
 usage:
-  CUDA_VISIBLE_DEVICES=0 python scratchpad/sweep_knob_frontier.py \
+  CUDA_VISIBLE_DEVICES=0 python scripts/sweep_knob_frontier.py \
       --ckpt <path> --label distill --knob noise_scale \
       --values 0.6,0.8,1.0,1.5,2.0 --nfes 1,2 --out scratchpad/frontier/k.json
 """

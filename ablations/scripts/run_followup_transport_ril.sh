@@ -1,6 +1,5 @@
 #!/bin/bash
-# reviewer 4w3P follow-up (i): transport off while retaining ril
-# (rebuttals/followup_experiments_plan.md).
+# Train the transport-loss ablations with RIL.
 #
 # each arm resumes a 100k checkpoint (weights, ema, optimizer, global step) and
 # runs the reported lm1b +ril stage to 200k exactly as the 08-08 run did:

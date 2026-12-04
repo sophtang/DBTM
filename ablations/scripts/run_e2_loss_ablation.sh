@@ -1,5 +1,5 @@
 #!/bin/bash
-# rebuttal E2: loss-term ablation grid on lm1b (rebuttals/rebuttals_plan.md).
+# Run the LM1B loss-term ablation grid.
 # every arm is the C2 recipe (sweep_atm_lm_refinement.sh) with one loss knob
 # changed, trained 100k steps and compared against C2's 100k checkpoint (arm A,
 # no new run). C2 ran max_steps=1M, so the lr schedule is pinned to its values

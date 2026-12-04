@@ -1,6 +1,5 @@
 #!/bin/bash
-# reviewer 4w3P follow-up (ii): masked-diffusion baseline with the dbtm commit
-# sampler and quality head (rebuttals/followup_experiments_plan.md).
+# Train the masked-diffusion baseline with the DBTM sampler and quality head.
 #
 # algo.name=mdlm_lm (btm_lm/algo.py MDLM_LM) on the refine_atm_lm config: the
 # same small time-free dit backbone, the standard mdlm nelbo, the shared

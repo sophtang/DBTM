@@ -1,5 +1,5 @@
 #!/bin/bash
-# rebuttal job queue (rebuttals/rebuttals_plan.md). each job waits until enough
+# LM1B ablation queue. Each job waits until enough
 # gpus are idle (low memory AND low utilization, checked twice) and never shares
 # a gpu with a running job.
 #

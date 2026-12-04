@@ -1,5 +1,5 @@
 #!/bin/bash
-# M1 repair loss (rebuttals/iteration_convergence_plan.md). each arm resumes C2
+# Repair-loss ablation. Each arm resumes C2
 # at 200k (optimizer and lr schedule restored) and trains to 250k with the repair
 # loss on, so C2's own 250k checkpoint is the matched no-repair control.
 #

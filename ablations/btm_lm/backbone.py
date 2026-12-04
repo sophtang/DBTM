@@ -163,10 +163,7 @@ class BTMDIT(nn.Module):
         self.sigma_map = TimestepEmbedder(cond_dim)
         self.rotary_emb = Rotary(dim // n_heads)
         fast_jvp = bool(getattr(config.algo, 'fast_jvp_attn', False))
-        # deltaflow (docs/plan_deltaflow_integration.md): model.block_pattern
-        # swaps some blocks for bidirectional gdn mixers. unset -> _pattern is
-        # None -> the else branch below, which is the original construction
-        # verbatim: no import, no module, no rng draw (section 3a).
+        # An optional block pattern replaces attention blocks with gated delta mixers.
         self._block_pattern = None
         if getattr(config.model, 'block_pattern', None) is not None:
             # lazy import: btm_lm.gdn pulls in flm's dit and (later) triton, so

@@ -1,5 +1,5 @@
 #!/bin/bash
-# matched-entropy frontiers for the 4w3P follow-up response.
+# Compute matched-entropy frontiers for the attribution experiments.
 # (i)  150k checkpoints of T0, X1, T0ril and the original +ril run: the table r7
 #      protocol (prior sigma x commit temperature, then repetition penalty).
 # (ii) mdlm 200k (3.40e18 flops, matched to dbtm base 100k at 3.37e18): commit

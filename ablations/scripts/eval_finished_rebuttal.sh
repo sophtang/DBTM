@@ -1,5 +1,5 @@
 #!/bin/bash
-# evaluate finished rebuttal runs (rebuttals/rebuttal_responses.md).
+# Evaluate saved LM1B ablation checkpoints.
 #   m1      plain iteration (e3 mode) + frontier: M1 repair d1 @250k
 #   c2      plain iteration (e3 mode) + frontier: C2 @250k (no-repair control)
 #   e5      frontier: E5 temperature 1.0 @150k, then the commit run @150k (control)

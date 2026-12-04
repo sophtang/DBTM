@@ -1,5 +1,5 @@
 """rebuttal E3 (why plain map iteration fails) and E4 (fixed-point residual vs
-sample quality) on lm1b. see rebuttals/rebuttals_plan.md.
+sample quality) on LM1B.
 
 e3, on the sigma=1.2 checkpoint behind table 10:
   1. input statistics (per-position coordinate sum, max coordinate, norm) of

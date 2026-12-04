@@ -171,13 +171,8 @@ class BTMBase(L.LightningModule):
             self.puzzle_emb_weight_decay = float(getattr(
                 config.optim, 'puzzle_emb_weight_decay', 0.1))
 
-        # hrm-style per-position input injection: add an embedding of the
-        # source cell to each answer position's token embedding, so a cell
-        # reads its input locally instead of attending across the prompt gap
-        # (901 positions on the 30x30 tasks; measured to stall structure
-        # copying, see btm_rm/results_maze.md). derived from the latent inside
-        # forward_net rather than stashed per batch, so it survives the rollout
-        # losses' row expansion unlike the puzzle-embedding stash above.
+        # Embed the source cell at its corresponding answer position. Compute
+        # the embedding from the current latent so rollout batches can expand.
         self.input_injection = bool(getattr(ac, 'input_injection', False))
         if self.input_injection:
             src_len = int(getattr(tokenizer, 'seq_len', 0))
@@ -791,23 +786,12 @@ class SolveAccEvalMixin:
     conditioned on the puzzle prefix for the first N val batches and measures
     exact token match against ground truth, for checkpoint selection."""
 
-    _MAZE_KEYS = ('path_prec', 'path_rec', 'wall_viol', 'cells_emitted',
-                  'valid_path', 'valid_shortest')
-
     def _init_eval(self):
         self.solve_acc = torchmetrics.MeanMetric()
         self._solve_acc_in_val = bool(getattr(
             self.config.eval, 'solve_acc_in_val', True))
         self._solve_acc_val_batches = int(getattr(
             self.config.eval, 'solve_acc_val_batches', 4))
-        # maze path metrics: exact match sits at a hard 0 on maze for tens of
-        # thousands of steps, so best_solve_acc selects nothing and the run
-        # sails past its own peak (btm_rm/plan_maze.md P0). off unless the data
-        # yaml sets maze_metrics.
-        self._maze_eval = bool(getattr(self.config.data, 'maze_metrics', False))
-        self.maze_meters = ({k: torchmetrics.MeanMetric()
-                             for k in self._MAZE_KEYS}
-                            if self._maze_eval else {})
 
     def validation_step(self, batch, batch_idx):
         # deterministic validation: fix the rng per (rank, batch) so the metrics
@@ -873,30 +857,11 @@ class SolveAccEvalMixin:
             hit = hit | ~valid[:, P:].bool()
         correct = hit.all(dim=1).float()
         self.solve_acc.update(correct)
-        if self._maze_eval:
-            self._record_maze_metrics(gt, gen)
         self._last_val_samples = samples.detach().cpu()
-
-    def _record_maze_metrics(self, gt, gen):
-        """path precision/recall, wall violations and shortest-path validity
-        on the sampled grids (btm_rm/maze_metrics.py). nan rows (nothing
-        emitted) are skipped per key rather than poisoning the mean."""
-        from btm_rm import maze_metrics
-        gt_np = gt.detach().cpu().numpy()
-        gen_np = gen.detach().cpu().numpy()
-        for i in range(gt_np.shape[0]):
-            row = maze_metrics.row_metrics(gt_np[i], gen_np[i])
-            for k, meter in self.maze_meters.items():
-                v = row[k]
-                if v == v:
-                    meter.to(self.device).update(
-                        torch.tensor(v, device=self.device))
 
     def on_validation_epoch_start(self):
         if self._solve_acc_in_val:
             self.solve_acc.reset()
-            for meter in self.maze_meters.values():
-                meter.reset()
 
     def on_validation_epoch_end(self):
         if not self._solve_acc_in_val or self.global_step == 0:
@@ -905,20 +870,6 @@ class SolveAccEvalMixin:
         # must reach it in lockstep.
         acc = self.solve_acc.compute()
         self.log('val/solve_acc', acc, prog_bar=True, rank_zero_only=False)
-        if self._maze_eval:
-            vals = {k: float(m.to(self.device).compute())
-                    for k, m in self.maze_meters.items()}
-            pr, rc, wv = (vals['path_prec'], vals['path_rec'],
-                          vals['wall_viol'])
-            f1 = 2 * pr * rc / (pr + rc) if pr > 0 and rc > 0 else 0.0
-            # the checkpoint monitor: path quality discounted by illegal cells.
-            # moves long before exact match or valid_shortest leave 0. an
-            # all-nan key means nothing was emitted at all, which scores 0
-            # rather than poisoning the monitor with a nan.
-            vals['score'] = f1 * (1.0 - wv) if wv == wv else 0.0
-            for k, v in vals.items():
-                self.log(f'val/maze_{k}', v,
-                         prog_bar=(k == 'score'), rank_zero_only=False)
         self._print_val_samples(acc)
 
     def _print_val_samples(self, acc, n_show=4):
@@ -1332,7 +1283,7 @@ class ATM(BTMBase):
         self.anchor_lambda = float(getattr(config.algo, 'anchor_lambda', 0.0))
         self.anchor_t_min = float(getattr(config.algo, 'anchor_t_min', 0.0))
 
-        # repair (rebuttals/iteration_convergence_plan.md, M1): apply the map to
+        # Repair loss: apply the map to
         # its own soft predictions and pin the result to x1 for t >= repair_t_min
         self.repair_lambda = float(getattr(config.algo, 'repair_lambda', 0.0))
         self.repair_depth = int(getattr(config.algo, 'repair_depth', 1))
@@ -2715,61 +2666,6 @@ class ATM(BTMBase):
 
         return torch.where(frozen, ids, pred)
 
-    @torch.no_grad()
-    def generate_breadth(self, num_samples, n, num_steps=None,
-                         prefix_tokens=None, prefix_lengths=None,
-                         chunk_size=None):
-        """n independent sampler rollouts per row (eqr-style breadth) plus
-        per-rollout selection scores from ONE extra forward on each final
-        committed grid. returns (ids (B, n, L), scores) with scores
-        'self_consistency' = mean prob T(X) gives the committed token over the
-        answer cells (the convergence analog), and 'phi_mean' (mean quality
-        head output) when a phi head exists. the eval side supplies task
-        validity and does the picking (btm_rm/select.py)."""
-        assert getattr(self, 'puzzle_emb', None) is None, (
-            'generate_breadth does not repeat the puzzle conditioning stash')
-        B, L, V = num_samples, self.num_tokens, self.vocab_size
-        device = self.device
-        rep = lambda t: None if t is None else t.repeat_interleave(n, dim=0)
-        p_tok, p_len = rep(prefix_tokens), rep(prefix_lengths)
-        Bn = B * n
-        chunk = Bn if not chunk_size else int(chunk_size)
-        outs = []
-        for s in range(0, Bn, chunk):
-            e = min(Bn, s + chunk)
-            outs.append(self.generate_samples(
-                e - s, num_steps=num_steps,
-                prefix_tokens=None if p_tok is None else p_tok[s:e],
-                prefix_lengths=None if p_len is None else p_len[s:e]))
-        ids = torch.cat(outs, dim=0)                          # (Bn, L)
-
-        prefix_mask, _ = self._build_prefix(Bn, p_tok, p_len, device)
-        answer = (torch.ones(Bn, L, dtype=torch.bool, device=device)
-                  if prefix_mask is None else ~prefix_mask.squeeze(-1))
-        af = answer.float()
-        denom = af.sum(dim=1).clamp(min=1)
-
-        shared = getattr(self, 'predictor_shared', False)
-        predictor = getattr(self, 'predictor', None)
-        sc, pm = [], []
-        for s in range(0, Bn, chunk):
-            e = min(Bn, s + chunk)
-            X = F.one_hot(ids[s:e], V).to(self.dtype)
-            zeros = torch.zeros(e - s, device=device)
-            out = self.forward_net(X, zeros, return_hidden=shared)
-            out, hidden = out if shared else (out, None)
-            Y = out.softmax(dim=-1)
-            agree = Y.gather(-1, ids[s:e].unsqueeze(-1)).squeeze(-1).float()
-            sc.append((agree * af[s:e]).sum(1) / denom[s:e])
-            if predictor is not None:
-                inp = hidden if shared else Y
-                mu = predictor(inp).squeeze(-1).sigmoid().float()
-                pm.append((mu * af[s:e]).sum(1) / denom[s:e])
-        scores = {'self_consistency': torch.cat(sc).view(B, n)}
-        if predictor is not None:
-            scores['phi_mean'] = torch.cat(pm).view(B, n)
-        return ids.view(B, n, L), scores
-
     @staticmethod
     def _floored_commit(score, frozen, kmin, arangeL, threshold):
         """(conf >= p) | top-kmin commit mask, the rule generate_refinement uses.
@@ -3044,9 +2940,7 @@ class REFINE_ATM(NextLatMixin, ATM):
             raise ValueError(
                 'refinement_in_loop, ril_oracle and ril_remap are separate '
                 'arms; enable at most one')
-        # lopd: privileged-teacher on-policy self-distillation (after LOPD,
-        # arXiv 2608.13040; see btm_rm/plan_maze.md section 4). 0 = off, and
-        # off is byte-identical to before.
+        # Privileged-context distillation is disabled when lopd_lambda is zero.
         self.lopd_lambda = float(getattr(ac, 'lopd_lambda', 0.0))
         self.lopd_seed_max = float(getattr(ac, 'lopd_seed_max', 0.25))
         self.lopd_seed_min = float(getattr(ac, 'lopd_seed_min', 0.0))
@@ -3536,31 +3430,11 @@ class REFINE_ATM(NextLatMixin, ATM):
         return min(1.0, (st - self.lopd_start_step) / self.lopd_warmup_steps)
 
     def _lopd_loss(self, x0, valid, prompt_len=None):
-        """privileged-teacher on-policy self-distillation (btm_rm/plan_maze.md
-        section 4.4, after LOPD arXiv 2608.13040).
+        """Distill from a rollout with extra ground-truth cells pinned.
 
-        roll the STUDENT forward under its own commits, which at sampling time
-        are wrong about half the cells. then build a TEACHER state from that
-        same rollout by additionally pinning a random fraction of true answer
-        cells, and supervise the student's per-cell distribution against the
-        teacher's. the teacher is the same weights with privileged context, so
-        its answer from a partly-wrong state is a target the student can
-        actually reach, where hard ce to x0 from that state often is not.
-
-        this differs from rilD, which supervises at states whose committed
-        cells are correct by construction (ril_oracle_commit=x1), i.e. states
-        the sampler never visits.
-
-        LOPD carries the privilege as retrieved-and-compressed latent tokens;
-        here it is pinned cells instead, because the information the maze
-        student is missing is the search result (~400 bits of which cells lie
-        on a shortest path) rather than a compressible procedure, and a
-        bottlenecked latent measurably cannot carry it (plan_maze.md 4.3). the
-        privileged margin is therefore diagnostic: with a data seed there is
-        nothing to learn about the privilege itself, so the teacher's gain is
-        logged and not optimized.
-
-        returns (soft_ce, hard_ce, teacher_gain, seed_frac)."""
+        Returns the soft and hard losses, the teacher gain, and the fraction
+        of answer cells given to the teacher.
+        """
         B, L, V = x0.shape[0], self.num_tokens, self.vocab_size
         dev = self.device
         zeros = torch.zeros(B, device=dev)
@@ -3875,7 +3749,7 @@ class REFINE_ATM_Sudoku(SolveAccEvalMixin, REFINE_ATM):
 
 class MDLM_LM(REFINE_ATM_LM):
     """Masked-diffusion baseline on the DBTM backbone, sampler and quality head
-    (reviewer 4w3P follow-up (ii), rebuttals/followup_experiments_plan.md).
+    used in the LM1B attribution experiment.
 
     every input row that is not an exact one-hot vertex is replaced by the
     [MASK] one-hot before the backbone, so the shared refinement sampler, the
