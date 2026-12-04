@@ -1,0 +1,128 @@
+defaults:
+  - _self_
+  - /callbacks: [checkpoint_every_n_steps, checkpoint_monitor, checkpoint_gen_ppl, learning_rate_monitor]
+  - /data: openwebtext
+  - /model: small
+  - /strategy: ddp
+  - /noise: log-linear
+  - /lr_scheduler: constant_warmup
+  - /prior: none
+  - /algo: aflm_lm
+
+mode: train  # train / ppl_eval / sample_eval
+
+seed: 1
+
+loader:
+  global_batch_size: 256
+  eval_global_batch_size: ${.global_batch_size}
+  batch_size: ${div_up:${.global_batch_size}, ${eval:${trainer.devices} * ${trainer.num_nodes}}}
+  eval_batch_size: ${div_up:${.eval_global_batch_size}, ${eval:${trainer.devices} * ${trainer.num_nodes}}}
+  num_workers: 4
+  pin_memory: True
+
+sampling:
+  # autonomous flow: integrate the time-independent field as an ODE. each
+  # entry is a sampling-step count evaluated in validation (gen-PPL/entropy).
+  steps: [32, 64]
+  num_sample_batches: 1
+  # semi-autoregressive block sweep (needs algo.pertoken_schedule=ar). when
+  # true, generation commits the sequence left-to-right in blocks instead of
+  # one-shot / full-sequence.
+  autoregressive: false
+  ar_block_size: 32           # tokens committed per AR stage
+  ar_steps_per_block: 8       # denoise steps per block (ATM: 1-2 is enough)
+  # posterior-refinement sampler (ATM_LM, fmlm+ style): each round predict the
+  # full clean sequence, commit high-confidence tokens as clean context, renoise
+  # the rest, repeat. needs algo.pertoken_schedule=clean_context training.
+  refinement: false
+  refinement_rounds: 8        # predict/commit rounds (NFE budget)
+  refinement_threshold: 0.9   # commit tokens with softmax confidence >= this
+  refinement_fresh_noise: true # renoise rejected tokens with fresh noise each round
+  # commit-token decode in refinement: 0 = argmax (greedy, default); >0 = sample
+  # the committed token from softmax(logits/temperature) (categorical). trades
+  # coherence (gen_ppl) for diversity (sample_entropy).
+  temperature: 0.0
+  # within-sequence repetition penalty in refinement: a token's prob is divided
+  # by (1 + times already committed in that sequence)^this before ranking and
+  # decoding. targets sample_entropy, which is the token-count entropy within
+  # one sequence. 0 = off. no effect at rounds=1 (nothing committed yet).
+  repetition_penalty: 0.0
+  # frequency-debiased commit score: add this * per-row standardised corpus
+  # surprisal of each cell's argmax to the commit score, so rare (content)
+  # tokens commit before frequent (function) ones. 0 = off. decode only; the
+  # unigram table is built from the train split in sample_eval.
+  refinement_freq_debias: 0.0
+
+training:
+  ema: 0.9999
+  antithetic_sampling: True
+  finetune_path: ''
+
+eval:
+  checkpoint_path: ''
+  disable_ema: False
+  ema_decay: null
+  compute_generative_perplexity: False
+  perplexity_batch_size: 8
+  compute_perplexity_on_sanity: False
+  gen_ppl_eval_model_name_or_path: gpt2-large
+  eval_model_name: gpt2-large
+  generate_samples: True
+  generated_samples_path: ${cwd:}/samples.json
+  gen_ppl_in_val: True
+  gen_ppl_val_batches: 1
+  gen_ppl_batch_size: 4
+  val_gen_ppl_model: gpt2  # lighter model used during training val
+  entropy_gate_threshold: 3.0  # val/gen_ppl_gated penalizes evals below this
+
+optim:
+  weight_decay: 0
+  lr: 3e-4
+  beta1: 0.9
+  beta2: 0.999
+  eps: 1e-8
+  ln_tune: none
+
+trainer:
+  _target_: lightning.Trainer
+  accelerator: cuda
+  num_nodes: 1
+  devices: ${device_count:}
+  accumulate_grad_batches: ${div_up:${loader.global_batch_size}, ${eval:${trainer.devices} * ${loader.batch_size} * ${trainer.num_nodes}}}
+  gradient_clip_val: 1.0
+  precision: 'bf16'
+  num_sanity_val_steps: 2
+  max_steps: 500_000
+  log_every_n_steps: 100
+  limit_train_batches: 1.0
+  limit_val_batches: 1.0
+  val_check_interval: 5000
+
+wandb:
+  entity: null   # personal team set via run script (wandb.entity=...)
+  project: btm
+  notes: Autonomous flow language model
+  group: null
+  job_type: null
+  name: null
+  id: ${.name}_${seed}
+  tags:
+    - ${data.train}
+    - ${algo.name}
+
+hydra:
+  # config groups /data /model /strategy /noise /lr_scheduler /prior /callbacks
+  # live in flm/configs; only /algo is local. run script cds to btm/ so PWD
+  # points there.
+  searchpath:
+    - file://${oc.env:PWD}/flm/configs
+  run:
+    dir: ./outputs/${data.train}/${now:%Y.%m.%d}/${now:%H%M%S}
+  job:
+    chdir: true
+
+checkpointing:
+  save_dir: ${cwd:}
+  resume_from_ckpt: false
+  resume_ckpt_path: ${.save_dir}/checkpoints/last.ckpt

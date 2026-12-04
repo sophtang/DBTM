@@ -1,0 +1,9 @@
+best:
+  _target_: lightning.pytorch.callbacks.ModelCheckpoint
+  dirpath: ${checkpointing.save_dir}/checkpoints
+  filename: best
+  monitor: val/gen_ppl_gated
+  mode: min
+  save_top_k: 1
+  enable_version_counter: false
+  auto_insert_metric_name: false

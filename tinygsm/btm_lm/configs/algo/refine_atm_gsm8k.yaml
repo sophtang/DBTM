@@ -1,0 +1,129 @@
+# BTM-GSM8K: REFINE transport map (ATM_GSM8K + learnable self-correction
+# predictor). co-trains the conditional transport map T (algorithm 2, unchanged)
+# and a small autonomous quality head phi from scratch. phi reads the one-shot
+# map output T(z) and predicts per-token mu = p(x^i = argmax T(z)^i), bce vs
+# 1[argmax T(z) == x] over the answer region. quality_lambda=0 reproduces
+# atm_gsm8k exactly (no phi, no extra forward/rng).
+name: refine_atm_gsm8k
+
+# the transport map is inherently time-independent.
+autonomous: true
+
+# ── Interpolant ──────────────────────────────────────────────────────
+noise_scale: 1.0            # Gaussian-latent prior std
+t_min: 0.0
+t_max: 1.0
+time_schedule: uniform      # uniform | logit_normal
+t_p_mean: -0.8              # only used when time_schedule=logit_normal
+t_p_std: 0.8
+self_stopping: false        # alpha_t=(1-t)^a so idot->0 at the target (t->1);
+                            # false = linear (a=1).
+schedule_exponent: 2.0      # exponent a, only used when self_stopping=true
+pertoken_alpha: false       # independent time per token (enables remap/refine)
+pertoken_schedule: iid      # iid | ar | clean_context (only when pertoken_alpha)
+ar_band_width: 0.2          # AR soft frontier width (fraction of the sequence)
+
+# ── Algorithm 2 ──────────────────────────────────────────────────────
+boundary_lambda: 1.0        # weight on the endpoint boundary |T(x1)-x1|^2
+anchor_lambda: 1.0          # anchor T(I_t)->x1 (anti-collapse)
+anchor_t_min: 0.85          # only anchor near the data (t>=0.85)
+# optional linear anneal of the anchor gate floor. null = off (constant
+# anchor_t_min, the behaviour every run to date has had). when set, the gate
+# moves linearly anchor_t_min -> anchor_t_min_final across
+# [anneal_start, anneal_end] GLOBAL steps and holds flat outside that window.
+anchor_t_min_final: null
+anchor_t_min_anneal_start: 0
+anchor_t_min_anneal_end: 0
+# minibatch ot pairing of z<->x1. on by default here: the quality label
+# 1[argmax T(z) == x] needs z paired to a data point, else it degenerates to
+# all-zeros. needs POT (ot).
+ot_coupling: true
+endpoint_loss: ce           # boundary/anchor supervision: ce | mse | adaptive
+consistency_loss: mse       # self-consistency form: mse | ce | adaptive
+transport_adaptive_p: 1.0   # focal p for the consistency (transport) term
+endpoint_adaptive_p: 0.5    # focal p for the boundary/anchor (endpoint) term
+adaptive_c: 1.0             # stabilizer in 1/(delta_sq+c)^p
+semigroup_lambda: 0.0       # idempotency penalty T(I_t) vs sg(T^2(I_t)). 0 = off
+semigroup_loss: ce          # ce | mse | adaptive
+semigroup_adaptive_p: 1.0   # focal p, only used when semigroup_loss: adaptive
+learned_weighting: false    # edm-style learned loss weighting
+
+# ── Joint moment-matching ────────────────────────────────────────────
+joint_lambda: 0.0           # weight on the (scale-normalized) moment loss
+joint_proj_dim: 128         # random projection dim d (V -> d)
+joint_proj_seed: 0          # seed for the fixed gaussian projection P
+joint_offsets: [1, 2]       # token gaps matched (adjacent, skip-1, ...)
+joint_mdata_path: null      # path to precomputed M_data .pt (required if >0)
+
+# ── REFINE self-correction predictor ──────────────────────────────────
+# co-trained quality head phi. detached from the map and gated by
+# quality_lambda, so quality_lambda=0 == plain ATM_GSM8K. to use phi at
+# sampling, enable posterior refinement (sampling.refinement=true); the
+# commit/remask decision then uses mu instead of softmax confidence.
+quality_lambda: 1.0          # weight on the bce quality term (0 = off, == ATM)
+quality_reweight: true       # pos_weight balance (correct tokens are sparse)
+# lever 1: train phi on the refinement rollout (clean-context states the sampler
+# queries, scoring only noisy/un-committed tokens) instead of one-shot pure noise,
+# so phi is in-distribution at rounds>0. needs the clean_context map training.
+quality_clean_context: false
+# lever 2: weight the quality bce by token information (-log unigram freq) so phi
+# ranks rare content tokens, not just frequent/easy ones. mean-1 normalized.
+quality_info_weight: false
+predictor_hidden_size: 256   # phi DIT width (small, REFINE tiny_dit)
+predictor_n_heads: 4
+predictor_n_blocks: 4
+# mitigations for the moving-target dynamics (off by default; see the run script):
+# (a) phi ema decay (smooths the target); null = use training.ema.
+quality_ema_decay: null
+# (b) quality_lambda warmup: hold phi off for quality_start_step (let the map
+# become non-degenerate), then ramp its weight in over quality_warmup_steps.
+quality_start_step: 0        # delay before phi contributes (0 = on from step 0)
+quality_warmup_steps: 0      # linear ramp length after the delay (0 = instant)
+
+# ── token-type importance weighting (phase 1, map loss) ──────────────
+# reweight the per-token map loss by token role: execution-critical code tokens
+# (operators, numbers, keywords, indentation, triple-quote) up, docstring region
+# down, words/pad neutral. mean-1 normalized over the answer region so the loss
+# magnitude is unchanged. off = uniform per-token mean (current behavior).
+token_type_weight: false
+# apply the same weight to the ROLLOUT endpoint ce (_ril_supervise), which
+# the holdT_* arms train through -- token_type_weight alone only reaches the
+# base loss and the ril clean-context term. separate flag so an in-flight run
+# under token_type_weight=true keeps its exact reduction on resume.
+ril_token_type_weight: false
+token_code_weight: 2.0        # weight for code-structural tokens
+token_docstring_weight: 0.3   # weight for the docstring region (NL filler)
+# apply the same token-type weight to phi's quality bce (commit ranking), so phi
+# prioritizes execution-critical code tokens. independent of token_type_weight;
+# composes multiplicatively with quality_info_weight. reuses token_code_weight /
+# token_docstring_weight.
+quality_token_type_weight: false
+
+# ── Decode ───────────────────────────────────────────────────────────
+suppress_pad_logit: true    # never emit PAD as a content token
+
+# ── rilE: non-committing on-policy rollout ────────────────────────────
+# separate arm to refinement_in_loop / ril_oracle (which live in the sudoku yaml
+# and are appended with "+" by the ril scripts; only the rilE keys are declared
+# here). nothing is ever frozen: each round re-ranks EVERY answer cell by phi's
+# mu, holds the top-k_r = ceil((r+1)/R * n_answer) at their CURRENT categorical
+# state, and renoises the rest to the interpolant i_t, so a token held at round r
+# can still be corrected at r+1. the state is supervised by the base losses
+# (transport + anchor) over the whole answer region, held cells included. the
+# chain state after round r IS the depth-(r+1) training state, so the n=1..R
+# sweep costs R forwards. eval path: sampling.refinement_commit=false.
+# see btm_lm/RILE_PLAN.md.
+ril_nocommit: false
+ril_nocommit_rounds: 4
+ril_nocommit_samples: 1
+ril_nocommit_t_min: null       # null = track algo.anchor_t_min
+ril_nocommit_threshold: null
+# a rollout state is (b, l, v): ~50 mb/row at l=512, v=49152, so 'one' (grad
+# batch B, all depths covered in expectation). 'all' is sudoku-only.
+ril_nocommit_depths: one
+ril_nocommit_target: x1        # x1 | pred (see RILE_PLAN.md)
+ril_nocommit_quality_label: argmax
+# the pinned question prefix already ties the rollout to x0 (this is what makes
+# the conditional arm well-posed), so the plain noise seed is correct here.
+ril_nocommit_seed: noise
+ril_nocommit_prefix_frac: null

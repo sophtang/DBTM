@@ -1,0 +1,6 @@
+train: openwebtext-train
+valid: openwebtext-valid
+tokenizer_name_or_path: gpt2
+cache_dir: ${oc.env:DBTM_DATA,${oc.env:PWD}/data}
+insert_train_eos: true
+insert_valid_eos: true

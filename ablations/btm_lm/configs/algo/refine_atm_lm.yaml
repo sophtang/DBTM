@@ -1,0 +1,184 @@
+# BTM-LM: REFINE transport map (ATM + learnable self-correction predictor).
+# co-trains the transport map T (algorithm 2, unchanged) and a small autonomous
+# quality head phi from scratch. phi reads the one-shot map output T(z) and
+# predicts per-token mu = p(x^i = argmax T(z)^i), bce vs 1[argmax T(z) == x].
+# quality_lambda=0 reproduces atm_lm exactly (no phi, no extra forward/rng).
+name: refine_atm_lm
+
+# the transport map is inherently time-independent.
+autonomous: true
+
+# ── Interpolant ──────────────────────────────────────────────────────
+noise_scale: 1.0            # Gaussian-latent prior std
+t_min: 0.0
+t_max: 1.0
+time_schedule: uniform      # uniform | logit_normal
+t_p_mean: -0.8
+t_p_std: 0.8
+self_stopping: false
+schedule_exponent: 2.0
+interp_schedule: linear     # linear | argmax. argmax warps the noise coefficient
+                            # via the argmax-recovery spline (assumes noise_scale=1)
+time_reparam: true          # flm eq 25: warp sampled t through the argmax spline.
+                            # same state dist as interp_schedule=argmax but warps
+                            # time (interpolant stays linear). auto-skipped under
+                            # argmax and time_schedule=logit_normal.
+pertoken_alpha: false
+pertoken_schedule: iid
+ar_band_width: 0.2
+
+# ── Algorithm 2 ──────────────────────────────────────────────────────
+boundary_lambda: 1.0
+anchor_lambda: 1.0
+anchor_t_min: 0.85
+# minibatch ot pairing of z<->x1. on by default here: the quality label
+# 1[argmax T(z) == x] needs z paired to a data point, else it degenerates to
+# all-zeros. needs POT (ot).
+ot_coupling: true
+endpoint_loss: ce
+consistency_loss: mse
+transport_adaptive_p: 1.0
+endpoint_adaptive_p: 0.5
+adaptive_c: 1.0
+semigroup_lambda: 0.0
+semigroup_loss: ce
+semigroup_adaptive_p: 1.0
+learned_weighting: false
+
+# gradient-adaptive weighting (gradnorm-style balancing, reference btm/loss.py):
+# rescale each apply_to term so its output-layer gradient norm matches the
+# numerator (reference) term's, weight = ||grad numerator|| / (||grad term|| +
+# eps), detached. the numerator term itself keeps weight 1. set gaw_apply_to to
+# a list to rescale several terms, e.g. [transport,endpoint,anchor] with
+# gaw_numerator=endpoint scales transport+anchor to endpoint's grad norm.
+gradient_adaptive_weighting: false
+gaw_apply_to: transport     # term(s) rescaled: transport | endpoint | anchor | semigroup, or a list
+gaw_numerator: endpoint     # reference term whose grad norm is the target scale
+gaw_eps: 1.0e-8
+gaw_clamp_min: null
+gaw_clamp_max: null
+
+# fused triton flash-jvp attention on the forward-mode path (btm_lm/jvp_sdpa,
+# vendored from tvm). much lower peak memory in the jvp forward, so MICRO can
+# rise; the kernel has no tanh softcap, so it changes the trained function
+# slightly (inert while |attn logits| << softcap=50). false = the materialized
+# O(L^2) sdpa, byte-identical to before.
+fast_jvp_attn: false
+
+# ── Joint moment-matching ────────────────────────────────────────────
+joint_lambda: 0.0
+joint_proj_dim: 128
+joint_proj_seed: 0
+joint_offsets: [1, 2]
+joint_mdata_path: null
+
+# ── REFINE self-correction predictor ──────────────────────────────────
+# co-trained quality head phi. detached from the map and gated by
+# quality_lambda, so quality_lambda=0 == plain ATM. to use phi at sampling,
+# enable posterior refinement (sampling.refinement=true); the commit/remask
+# decision then uses mu instead of softmax confidence.
+quality_lambda: 1.0          # weight on the bce quality term (0 = off, == ATM)
+quality_reweight: true       # pos_weight balance (correct tokens are sparse)
+# lever 1: train phi on the refinement rollout (clean-context states the sampler
+# queries, scoring only noisy/un-committed tokens) instead of one-shot pure noise,
+# so phi is in-distribution at rounds>0. needs the clean_context map training.
+quality_clean_context: false
+# lever 2: weight the quality bce by token information (-log unigram freq) so phi
+# ranks rare content tokens, not just frequent/easy ones. mean-1 normalized.
+quality_info_weight: false
+predictor_hidden_size: 256   # phi DIT width (small, REFINE tiny_dit)
+predictor_n_heads: 4
+predictor_n_blocks: 4
+# mitigations for the moving-target dynamics (off by default; see the _fix run):
+# (a) phi ema decay (smooths the target); null = use training.ema.
+quality_ema_decay: null
+# (b) quality_lambda warmup: hold phi off for quality_start_step (let the map
+# become non-degenerate), then ramp its weight in over quality_warmup_steps.
+quality_start_step: 0        # delay before phi contributes (0 = on from step 0)
+quality_warmup_steps: 0      # linear ramp length after the delay (0 = instant)
+
+# ── Self-distillation ────────────────────────────────────────────────
+# inherited from ATM, see configs/algo/atm_lm.yaml for the rationale. on a
+# refine checkpoint the teacher's commit ordering follows phi unless
+# +sampling.quality_refinement=false forces the softmax-confidence rule.
+self_distill: false         # master switch
+distill_lambda: 1.0         # weight on the added ce term
+distill_teacher_rounds: 8   # T, the teacher's nfe (direct mode: 8)
+distill_student_rounds: 1   # S, the student's nfe budget (direct mode: 1)
+distill_threshold: 0.9      # commit threshold for both rollouts
+distill_depth_sampling: false  # progressive mode: start at a random depth r < S
+distill_teacher_ema: true   # teacher takes the ema weights (what eval measures)
+# iterated distillation: refresh the frozen teacher every N steps instead of
+# pinning it. within a window the target is fixed, which is what keeps the
+# constant map expensive; across windows the teacher tracks the student and the
+# compression compounds. 0 = never refresh = the pinned-teacher arm, unchanged.
+# below ~1k steps the target is effectively live and collapses (measured: a live
+# target reached entropy 0.000 in 1250 steps); above ~20k the teacher is stale.
+distill_teacher_refresh: 0  # steps between refreshes; 0 = off
+distill_refresh_ema: true   # refresh from the ema shadow rather than raw weights
+# hold the distill term off until the map is worth distilling. with no teacher
+# checkpoint the teacher IS the student, so before this gate the target is a
+# near-random map's k-round output. 0 = on from step 0, unchanged.
+distill_start_step: 0       # delay before the distill term contributes
+distill_warmup_steps: 0     # linear ramp of its weight after the delay
+# soft distillation targets: match softmax(T(x_last)/tau), the teacher's LAST
+# map application, instead of the one-hot token it committed. hard ce is
+# mode-seeking, which is what costs entropy (the direct arm goes 247.1 @ 4.115 ->
+# 112.0 @ 3.950) and compounds across teacher refreshes. false = hard ce,
+# unchanged. distill_temp is the dial: tau -> 0 recovers the hard target exactly,
+# tau > 1 flattens it and hands the student the teacher's runners-up.
+distill_soft: false         # true = tempered-softmax target instead of argmax
+distill_temp: 1.0           # tau, only used when distill_soft=true
+# how the teacher builds the states the student is supervised on. 'commit' is the
+# sampler's rollout (argmax, freeze, dense elsewhere), so deeper states carry
+# hard committed context. 'remap' is the dense ladder X <- softmax(T(X)) with
+# nothing committed and nothing frozen, so the depths differ only by how many map
+# applications they have seen and every valid cell is supervised. the pair
+# isolates whether committed context is what buys the nfe compression.
+distill_chain: commit       # commit | remap
+# depths of the teacher chain at which to supervise the student, all against the
+# SAME teacher final answer. null = [0] = the pure one-shot arm, unchanged.
+distill_depths: null        # e.g. [0,1,2,3] to distil every intermediate state
+distill_depth_mode: one     # all stacks every depth (grad batch len(depths)*B);
+                            # one keeps a random listed depth per row
+distill_teacher_path: null  # pin the teacher to a fixed ckpt (see atm_lm.yaml)
+
+# trajectory curriculum, see configs/algo/atm_lm.yaml for the rationale.
+distill_traj: false         # master switch
+distill_traj_lambda: 0.5    # weight on the self-consistency ce
+distill_traj_rounds: 8      # N, chain depth
+distill_traj_hard: false    # match final ids instead of commit-time distributions
+traj_fresh_noise: true      # renoise un-committed cells between rounds. false
+                            # keeps the coupled draw so the ot pairing to x0
+                            # survives the rollout, which is what makes map_ce
+                            # well posed at un-committed cells
+distill_traj_commit: conf   # chain commit rule: conf (on-policy) | oracle (rank
+                            # cells by the map's prob ON x0, rilD's rule, so the
+                            # retained context is correct by construction).
+                            # oracle needs a real x0 pairing so it applies only
+                            # to coupled rows; free-noise rows fall back to conf
+distill_traj_commit_token: x1  # token placed in an oracle-committed cell: x1|argmax
+distill_traj_depths: null   # explicit depths to supervise, e.g. [0,1,2,3].
+                            # null uses every depth 0..rounds-1
+distill_traj_depth_mode: one  # all stacks every listed depth (grad batch
+                            # len(depths)*B, rilD's depths=all); one keeps a
+                            # single random listed depth per row (batch stays B)
+traj_data_lambda: 0.0       # ce against x0 at the same states (ril's own loss)
+distill_traj_start_step: 0  # hold the consistency term off until the map is
+                            # coherent. from scratch this MUST be nonzero: a
+                            # near-random map pulled toward agreeing with its
+                            # own noise is the constant-map attractor with
+                            # nothing to hold it. ~100k on lm1b
+distill_traj_warmup_steps: 0  # linear ramp of the weight after the gate
+distill_mix_start_step: 0   # when independent-noise rows start mixing in
+distill_mix_warmup_steps: 0 # linear ramp length
+distill_mix_final: 0.5      # final independent fraction; < 1 if traj_data_lambda > 0
+
+# ── Decode ───────────────────────────────────────────────────────────
+suppress_pad_logit: true    # never emit PAD as a content token
+
+# independent controls for the on-policy ril terms; null preserves the legacy gate.
+ril_commit_lambda: 1.0
+ril_quality_lambda: 1.0
+ril_start_step: null
+ril_warmup_steps: 0

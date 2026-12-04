@@ -1,0 +1,14 @@
+# @package _global_
+defaults:
+  - override /model: small
+
+lr_scheduler:
+  num_warmup_steps: 2500
+algo:
+  self_distill: true
+  distill_teacher_target_reppen: true
+  distill_temp: 1.0
+  distill_depths: [0, 1, 2, 3]
+  distill_depth_mode: all
+  quality_start_step: 0
+  quality_warmup_steps: 0

@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+outputs/
+/data/
+tinygsm/data/
+checkpoints/
+/wandb/
+*.ckpt
+samples.json
+logs/
+scratchpad/
+eval/
+
+/huggingface/

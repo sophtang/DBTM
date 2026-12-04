@@ -1,0 +1,13 @@
+checkpoint_gen_ppl:
+  _target_: lightning.pytorch.callbacks.ModelCheckpoint
+  # entropy-gated best gen_ppl: min val/gen_ppl among sampling.steps whose
+  # sample_entropy > eval.gen_ppl_entropy_gate (see on_validation_epoch_end).
+  # degenerate low-entropy checkpoints get a 1e9 sentinel and are never picked.
+  monitor: val/gen_ppl_gated
+  mode: min
+  save_top_k: 1
+  save_last: True # additionally always keep the latest run as last.ckpt
+  dirpath: ${checkpointing.save_dir}/checkpoints
+  filename: best_gen_ppl
+  auto_insert_metric_name: False
+  verbose: True

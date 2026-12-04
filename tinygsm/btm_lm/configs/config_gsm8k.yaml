@@ -1,0 +1,155 @@
+defaults:
+  - /callbacks: [checkpoint_every_n_steps, checkpoint_monitor, checkpoint_gen_ppl, learning_rate_monitor]
+  - /data: tiny-gsm
+  - /model: small
+  - /strategy: ddp
+  - /noise: log-linear
+  - /lr_scheduler: constant_warmup
+  - /prior: none
+  - /algo: aflm_gsm8k
+  # _self_ last: the overrides below (model.length, data.cache_dir) win over
+  # the included group defaults.
+  - _self_
+
+mode: train  # train / ppl_eval / sample_eval / gsm8k_eval
+
+seed: 1
+
+# block size 512 matches the cached TinyGSM tensors in data.cache_dir.
+model:
+  length: 512
+
+# tokenized tinygsm / gsm8k test caches are built here on the first run
+# (data=tiny-gsm-sft keys a SmolLM-135M cache; the tiny-gsm default builds a gpt2 one).
+data:
+  cache_dir: ${oc.env:PWD}/data/cache
+
+gsm8k:
+  output_dir: ${cwd:}/gsm8k_eval
+  timeout: 5.0
+  bootstrap_size: 1  # 1 = single estimate; >1 = bootstrap CI
+
+# loader / trainer / checkpoint cadence match the s-flm tinygsm baseline scripts.
+loader:
+  global_batch_size: 512
+  eval_global_batch_size: ${.global_batch_size}
+  batch_size: ${div_up:${.global_batch_size}, ${eval:${trainer.devices} * ${trainer.num_nodes}}}
+  eval_batch_size: ${div_up:${.eval_global_batch_size}, ${eval:${trainer.devices} * ${trainer.num_nodes}}}
+  num_workers: 16
+  pin_memory: True
+
+# match s-flm baseline checkpoint cadence (every 10k steps).
+callbacks:
+  checkpoint_every_n_steps:
+    every_n_train_steps: 10_000
+
+sampling:
+  # autonomous flow: integrate the time-independent field as an ODE. each
+  # entry is a sampling-step count evaluated in validation (gen-PPL/entropy).
+  # ATM forces [1] internally (one-shot transport).
+  steps: [32, 64]
+  num_sample_batches: 1
+  # semi-autoregressive block sweep (needs algo.pertoken_schedule=ar). when
+  # true, generation commits the answer left-to-right in blocks instead of
+  # one-shot / full-sequence.
+  autoregressive: false
+  ar_block_size: 32           # answer tokens committed per AR stage
+  ar_steps_per_block: 8       # denoise steps per block (ATM: 1-2 is enough)
+  # posterior-refinement sampler (ATM, fmlm+ style): each round predict the
+  # full clean answer, commit high-confidence tokens as clean context, renoise
+  # the rest, repeat. needs algo.pertoken_alpha=true +
+  # algo.pertoken_schedule=clean_context training. the question prefix is
+  # pinned clean from round 0.
+  refinement: false
+  refinement_rounds: 8        # predict/commit rounds (NFE budget)
+  # list of round counts to validate at, e.g. [4, 8] logs val/gen_ppl_steps_4
+  # and _steps_8 from one checkpoint. null = validate once at refinement_rounds.
+  # the first (smallest) entry drives val/gen_ppl and the gated best-ckpt monitor.
+  refinement_eval_rounds: null
+  refinement_threshold: 0.9   # commit tokens with softmax confidence >= this
+  refinement_fresh_noise: true # renoise rejected tokens with fresh noise each round
+  # commit ordering (phase 2a): confidence (highest-scoring tokens anywhere) or
+  # left_to_right (leftmost un-committed first, ar-ordered refinement).
+  refinement_order: confidence
+
+training:
+  ema: 0.9999
+  antithetic_sampling: True
+  finetune_path: ''
+
+eval:
+  checkpoint_path: ''
+  disable_ema: False
+  ema_decay: null
+  compute_generative_perplexity: False
+  perplexity_batch_size: 8
+  compute_perplexity_on_sanity: False
+  gen_ppl_eval_model_name_or_path: gpt2-large
+  eval_model_name: gpt2-large
+  generate_samples: True
+  generated_samples_path: ${cwd:}/samples.json
+  gen_ppl_in_val: True
+  gen_ppl_val_batches: 1
+  gen_ppl_batch_size: 4
+  val_gen_ppl_model: gpt2  # lighter model used during training val
+  entropy_gate_threshold: 3.0  # val/gen_ppl_gated penalizes evals below this
+  # which sampling.refinement_eval_rounds entry drives val/gen_ppl,
+  # val/sample_entropy and the entropy-gated best-ckpt monitor. null = the
+  # smallest, so adding a cheaper nfe to the sweep moves selection onto it;
+  # set it (e.g. 2) to log r1 without letting r1 pick the checkpoint.
+  select_steps: null
+  num_samples_per_question: 1  # gsm8k_eval self-consistency: K samples, majority vote
+  # in-training accuracy on the real gsm8k test set (posterior-refinement's
+  # eval.gsm8k_test_n). 0 = off. N problems scored at every eval round count,
+  # logged as val/gsm8k_acc_test_T{k}. val/gen_ppl cannot see a 0%-accuracy
+  # model, so this is the metric that says whether extra nfe buys correctness.
+  gsm8k_test_n: 0
+  gsm8k_exec_timeout: 5.0
+  gsm8k_test_json: ${oc.env:PWD}/gsm8k_test.json
+
+optim:
+  weight_decay: 0
+  lr: 3e-4
+  beta1: 0.9
+  beta2: 0.999
+  eps: 1e-8
+  ln_tune: none
+
+trainer:
+  _target_: lightning.Trainer
+  accelerator: cuda
+  num_nodes: 1
+  devices: ${device_count:}
+  accumulate_grad_batches: ${div_up:${loader.global_batch_size}, ${eval:${trainer.devices} * ${loader.batch_size} * ${trainer.num_nodes}}}
+  gradient_clip_val: 1.0
+  precision: 'bf16'
+  num_sanity_val_steps: 2
+  max_steps: 250_000
+  log_every_n_steps: 100
+  limit_train_batches: 1.0
+  limit_val_batches: 500
+  val_check_interval: 10_000
+  enable_progress_bar: false
+
+wandb:
+  entity: null   # personal team set via run script (wandb.entity=...)
+  project: btm
+  notes: Autonomous flow / transport map for GSM8K reasoning
+  group: null
+  job_type: null
+  name: null
+  id: ${.name}_${seed}
+  tags:
+    - ${data.train}
+    - ${algo.name}
+
+hydra:
+  run:
+    dir: ./outputs/${data.train}/${now:%Y.%m.%d}/${now:%H%M%S}
+  job:
+    chdir: true
+
+checkpointing:
+  save_dir: ${cwd:}
+  resume_from_ckpt: false
+  resume_ckpt_path: ${.save_dir}/checkpoints/last.ckpt

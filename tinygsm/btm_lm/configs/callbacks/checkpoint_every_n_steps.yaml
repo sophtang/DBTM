@@ -1,0 +1,21 @@
+checkpoint_every_n_steps:
+  _target_: lightning.pytorch.callbacks.ModelCheckpoint
+  # 1 = ROLLING LATEST (default): this callback is unmonitored, so lightning takes
+  # the _save_none_monitor_checkpoint path -- it saves UNCONDITIONALLY every
+  # every_n_train_steps and deletes the previous file. one 2.26GB {epoch}-{step}
+  # file per run that is always fresh, i.e. the resume point.
+  # do NOT set 0 and rely on checkpoint_monitor's last.ckpt instead: save_last on a
+  # MONITORED callback only fires when the top-k save fires
+  # (lightning 2.6 model_checkpoint.py ~L517: `if self._last_global_step_saved ==
+  # trainer.global_step`), so last.ckpt freezes at the last val/gen_ppl_gated
+  # improvement. measured on all 8 liniesw arms: last.ckpt stopped 6-9h before the
+  # run ended (ie01_grid_tmask froze at ~60k of 200k). resuming from it silently
+  # discards everything after that point.
+  # set -1 to keep every periodic ckpt (mid-training rewinds / per-step evals);
+  # that is ~2.26GB per every_n_train_steps, so raise the interval to match.
+  save_top_k: 1 # 1 = rolling latest, -1 = keep all, 0 = save none (unresumable)
+  save_last: False # save model as ${save_dir}/checkpoints/last.ckpt
+  dirpath: ${checkpointing.save_dir}/checkpoints
+  verbose: True
+  auto_insert_metric_name: False
+  every_n_train_steps: 25000

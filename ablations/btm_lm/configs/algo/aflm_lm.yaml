@@ -1,0 +1,38 @@
+# BTM-LM: Autonomous discrete flow on token sequences (lm1b, owt).
+# Time-independent network (learns the occupancy-averaged field F0).
+name: aflm_lm
+
+# ── Autonomous flow ──────────────────────────────────────────────────
+# autonomous: network drops the time token -> learns F0.
+# parameterization:
+#   endpoint  -> autonomous denoiser (endpoint CE, sample via (X_pred-X)/(1-t))
+#   velocity  -> autonomous field   (regress (X1-X_t), integrate dX/ds=net(X))
+autonomous: true
+parameterization: endpoint
+field_horizon: 1.0          # integration horizon for the velocity sampler
+
+# ── Interpolant ──────────────────────────────────────────────────────
+# schedule_exponent a: noise coefficient alpha_t=(1-t)^a. a>1 makes the clean
+# signal emerge earlier in t (sharper categorical commitment) and is the
+# recommended regime for large vocab; a=1 is the linear interpolant.
+schedule_exponent: 1.0
+# label_smoothing eps relaxes the one-hot endpoint off the simplex vertex
+# (both the CE label and the interpolant target), keeping the target out of
+# the singular near-vertex regime. set >0 for large vocab.
+label_smoothing: 0.0
+noise_scale: 1.0            # Gaussian-latent prior std
+t_min: 0.0
+t_max: 1.0
+# pertoken_alpha: independent noise level per token (multitask SI, option B).
+# trains the autonomous net on mixed clean/noisy sequences -> enables
+# remap(): renoise a token subset and transport it back without renoising the
+# whole sequence. false keeps the original scalar-alpha mechanism unchanged.
+pertoken_alpha: false
+# per-token schedule (only when pertoken_alpha=true): iid | ar. 'ar' draws a
+# soft monotone (upper-triangular) schedule so earlier tokens are cleaner than
+# later ones -> later tokens train with the partial context of earlier ones.
+pertoken_schedule: iid
+ar_band_width: 0.2          # AR soft frontier width (fraction of the sequence)
+
+# ── Decode ───────────────────────────────────────────────────────────
+suppress_pad_logit: true    # never emit PAD as a content token

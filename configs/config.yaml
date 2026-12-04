@@ -1,0 +1,78 @@
+defaults:
+  - _self_
+  - algo: dbtm
+  - data: owt
+  - model: small-linear
+  - lr_scheduler: constant_warmup
+  - strategy: ddp
+  - callbacks: [latest, best, lr_monitor]
+  - wandb: null
+  - experiment: null
+
+seed: 1
+
+loader:
+  global_batch_size: 128
+  batch_size: 8
+  eval_batch_size: 8
+  num_workers: 16
+  pin_memory: true
+
+sampling:
+  eval_rounds: [1, 2, 4]
+  refinement_threshold: 0.9
+  refinement_fresh_noise: true
+  temperature: 0.0
+  repetition_penalty: 1.0
+  quality_refinement: false
+
+training:
+  ema: 0.9999
+  antithetic_sampling: true
+  finetune_path: ''
+
+eval:
+  checkpoint_path: ''
+  disable_ema: false
+  gen_ppl_model: gpt2-large
+  val_gen_ppl_model: ${.gen_ppl_model}
+  perplexity_batch_size: 8
+  gen_ppl_val_batches: 1
+  gen_ppl_batch_size: 4
+  entropy_gate_threshold: 4.8
+  select_rounds: 2
+  solve_acc_val_batches: 4
+  rounds: [1, 2, 4, 8, 16, 128, 256, 1024]
+  num_samples: 1024
+  batch_size: 16
+  output_path: null
+
+optim:
+  lr: 3e-4
+  weight_decay: 0
+
+trainer:
+  _target_: lightning.Trainer
+  accelerator: cuda
+  num_nodes: 1
+  devices: ${device_count:}
+  accumulate_grad_batches: ${div_up:${loader.global_batch_size}, ${eval:${trainer.devices} * ${loader.batch_size} * ${trainer.num_nodes}}}
+  gradient_clip_val: 1.0
+  precision: bf16
+  num_sanity_val_steps: 2
+  max_steps: 1_000_000
+  log_every_n_steps: 100
+  limit_val_batches: 64
+  val_check_interval: 4000
+  enable_progress_bar: false
+
+checkpointing:
+  save_dir: ${cwd:}
+  resume: false
+  resume_ckpt_path: ${.save_dir}/checkpoints/latest.ckpt
+
+hydra:
+  run:
+    dir: ./outputs/${now:%Y.%m.%d}/${now:%H%M%S}
+  job:
+    chdir: true

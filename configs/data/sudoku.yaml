@@ -1,0 +1,9 @@
+train: sudoku
+valid: sudoku
+tokenizer_name_or_path: sudoku
+difficulty: easy
+num_train: 48000
+num_valid: 2000
+data_seed: 42
+num_workers: 1
+cache_dir: ${oc.env:DBTM_DATA,${oc.env:PWD}/data}

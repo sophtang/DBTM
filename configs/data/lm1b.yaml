@@ -1,0 +1,6 @@
+train: lm1b
+valid: lm1b
+tokenizer_name_or_path: bert-base-uncased
+cache_dir: ${oc.env:DBTM_DATA,${oc.env:PWD}/data}
+insert_train_eos: true
+insert_valid_eos: true

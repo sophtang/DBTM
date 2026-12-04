@@ -1,0 +1,14 @@
+# @package _global_
+defaults:
+  - /experiment/lm1b
+
+sampling:
+  temperature: 0.0
+eval:
+  select_rounds: null
+algo:
+  quality_lambda: 0.0
+  self_distill: true
+  distill_depths: [0, 1, 2, 3]
+  distill_depth_mode: all
+  distill_start_step: 100000

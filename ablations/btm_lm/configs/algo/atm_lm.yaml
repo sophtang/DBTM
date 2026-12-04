@@ -1,0 +1,242 @@
+# BTM-LM: Autonomous transport map on token sequences (Algorithm 2).
+# Time-independent map T: one-shot generation x1 ~ T(z), z ~ N(0, noise_scale^2).
+name: atm_lm
+
+# the transport map is inherently time-independent.
+autonomous: true
+
+# ── Interpolant ──────────────────────────────────────────────────────
+noise_scale: 1.0            # Gaussian-latent prior std
+t_min: 0.0
+t_max: 1.0
+# training-time t sampling: uniform (U[t_min,t_max], optional antithetic) or
+# logit_normal (elf-style t=sigmoid(N(t_p_mean,t_p_std)), biased toward noisier
+# t). note logit_normal at t_p_mean=-0.8 puts <0.1% of mass above
+# anchor_t_min=0.85 (vs ~15% uniform), so revisit anchor_t_min when enabling it.
+time_schedule: uniform      # uniform | logit_normal
+t_p_mean: -0.8              # only used when time_schedule=logit_normal
+t_p_std: 0.8
+self_stopping: false        # alpha_t=(1-t)^a so idot->0 at the target (t->1),
+                            # bounding grad T there. false = linear (a=1).
+schedule_exponent: 2.0      # exponent a, only used when self_stopping=true
+# interpolant schedule (independent of self_stopping/schedule_exponent): linear
+# keeps alpha_t=(1-t)^a; argmax warps the noise coeff via the argmax-recovery
+# spline (alpha_t=1-beta(t)) so training t spreads evenly over the argmax
+# transition. assumes noise_scale=1. builds the spline once at init. note the
+# plain argmax schedule has near-vertical endpoints (beta'(t)->1e4 at t->0,
+# ~1e10 at t->1), so idot blows up there: with argmax, clamp t_min/t_max away
+# from the ends (e.g. t_min=0.02, t_max=0.98) so the jvp target stays finite.
+interp_schedule: linear     # linear | argmax
+# flm-style time-axis reparameterization (flm eq 25): warp the sampled t
+# through the argmax-recovery spline (tau->data_weight) so training t
+# concentrates near the decision boundary. same state distribution as the
+# argmax interp_schedule but warps time (interpolant stays linear) instead of
+# the coefficient. on by default; auto-skipped under interp_schedule=argmax
+# (already warped) and time_schedule=logit_normal (own schedule). exact for the
+# a=1 path (self_stopping=false).
+time_reparam: true          # true | false
+# pertoken_alpha: independent time per token (multitask SI, option B). trains
+# the autonomous map on mixed clean/noisy sequences -> enables remap(): renoise
+# a token subset and re-map it without renoising the whole sequence. false
+# keeps the original scalar-alpha mechanism unchanged.
+pertoken_alpha: false
+# per-token schedule (only when pertoken_alpha=true): iid | ar | clean_context.
+# 'ar' draws a soft monotone (upper-triangular) schedule so earlier tokens are
+# cleaner than later ones -> later tokens train with the partial context of
+# earlier ones. 'clean_context' (fmlm+) pins a per-sequence bernoulli subset of
+# tokens fully clean and renoises the rest at a shared per-sequence time, so the
+# map trains on partially-committed sequences -> matches the refinement sampler
+# (sampling.refinement=true).
+pertoken_schedule: iid
+ar_band_width: 0.2          # AR soft frontier width (fraction of the sequence)
+
+# ── Algorithm 2 ──────────────────────────────────────────────────────
+transport_lambda: 1.0       # weight on the transport loss (0 skips the jvp)
+repair_lambda: 0.0          # M1 repair loss: T(sg T(I_t)) -> x1 (0 = off)
+repair_depth: 1             # self-applications rolled before the repair ce
+repair_t_min: null          # repair gate; null = anchor_t_min
+boundary_lambda: 1.0        # weight on the endpoint boundary |T(x1)-x1|^2
+anchor_lambda: 1.0          # anchor T(I_t)->x1 (anti-collapse). a high weight
+                            # at anchor_t_min=0 regresses pure noise -> sentence,
+                            # whose optimum is the unigram marginal (collapse).
+anchor_t_min: 0.85          # only anchor near the data (t>=0.85), where the
+                            # target is unambiguous; do not pin noise->sentence.
+ot_coupling: false          # minibatch OT pairing of z<->x1 (needs POT)
+endpoint_loss: ce           # boundary/anchor supervision: ce (->token id) is
+                            # sharper; mse's optimum is the centroid one-hot.
+consistency_loss: mse       # self-consistency form: mse (squared error on the
+                            # simplex) or ce (soft cross-entropy to the detached
+                            # pred+jvp teacher). same jvp->0 fixed point.
+# adaptive loss: detached focal reweighting w=(delta_sq+c)^-p of the squared-
+# error terms (reference btm/loss.py). enable via consistency_loss: adaptive
+# and/or endpoint_loss: adaptive. p<1 down-weights high-error positions.
+transport_adaptive_p: 1.0   # focal p for the consistency (transport) term
+endpoint_adaptive_p: 0.5    # focal p for the boundary/anchor (endpoint) term
+adaptive_c: 1.0             # stabilizer in 1/(delta_sq+c)^p
+# semigroup / idempotency penalty between T(I_t) and the detached second map
+# application T^2(I_t) (the generation-time op X<-T(X)): pull T(I_t) toward
+# sg(T^2(I_t)). a finite idempotency signal complementing the infinitesimal jvp
+# self-consistency (d/dt T(I_t)=0). ungated over t. 0 = off.
+semigroup_lambda: 0.0
+semigroup_loss: ce          # ce (soft cross-entropy to the detached teacher) |
+                            # mse | adaptive (focal-weighted squared error)
+semigroup_adaptive_p: 1.0   # focal p, only used when semigroup_loss: adaptive
+# edm-style learned loss weighting (karras edm2 uncertainty weighting): rescale
+# the squared-error consistency/anchor terms as delta_sq/exp(w(t)) + w(t) with a
+# small per-timestep net w(t), balancing per-t gradient magnitude in place of
+# hand-tuned lambdas. applies only to mse/adaptive forms (ce terms unweighted);
+# the boundary (fixed t=1) is left out. loss-only, so the map stays autonomous.
+learned_weighting: false
+
+# gradient-adaptive weighting (gradnorm-style balancing, reference btm/loss.py):
+# rescale each apply_to term so its output-layer gradient norm matches the
+# numerator (reference) term's, weight = ||grad numerator|| / (||grad term|| +
+# eps), detached. the numerator term itself keeps weight 1. default balances
+# transport (consistency) to endpoint (boundary). set gaw_apply_to to a list to
+# rescale several terms at once, e.g. [transport,endpoint,anchor] with
+# gaw_numerator=endpoint scales transport+anchor to endpoint's grad norm.
+# training-only (needs grad; skipped in validation). costs one extra partial
+# backward pass per (numerator + each rescaled) term per step.
+gradient_adaptive_weighting: false
+gaw_apply_to: transport     # term(s) rescaled: transport | endpoint | anchor | semigroup, or a list
+gaw_numerator: endpoint     # reference term whose grad norm is the target scale
+gaw_eps: 1.0e-8
+gaw_clamp_min: null         # optional floor on the weight
+gaw_clamp_max: null         # optional ceiling on the weight
+
+# fused triton flash-jvp attention on the forward-mode path (btm_lm/jvp_sdpa,
+# vendored from tvm). much lower peak memory in the jvp forward, so MICRO can
+# rise; the kernel has no tanh softcap, so it changes the trained function
+# slightly (inert while |attn logits| << softcap=50). false = the materialized
+# O(L^2) sdpa, byte-identical to before.
+fast_jvp_attn: false
+
+# ── Joint moment-matching ────────────────────────────────────────────
+# match the one-shot generation's feature-space n-gram moments to the data's,
+# injecting the token-token joint signal the per-position terms lack (targets
+# both diversity and local coherence at once). 0 = off. needs a precomputed
+# M_data at joint_mdata_path (scripts/precompute_joint_mdata.py) built with the
+# same proj seed/dim/offsets.
+joint_lambda: 0.0           # weight on the (scale-normalized) moment loss
+joint_proj_dim: 128         # random projection dim d (V -> d)
+joint_proj_seed: 0          # seed for the fixed gaussian projection P
+joint_offsets: [1, 2]       # token gaps matched (adjacent, skip-1, ...)
+joint_mdata_path: null      # path to precomputed M_data .pt (required if >0)
+
+# ── Self-distillation ────────────────────────────────────────────────
+# train the one-shot map to reproduce the multi-round refinement sampler run
+# under frozen (teacher) weights from the SAME noise draw. the point is nfe-1
+# quality: the 8-round sampler already reaches the target region (c2fin r8 =
+# 69.8 gen_ppl @ 4.013 entropy) while its own nfe-1 point is 247.1 @ 4.115.
+# unlike ril's map_ce against x0, the target is a deterministic function of z,
+# so the optimum is the teacher map and not the unconditional marginal. that
+# determinism needs sampling.refinement_fresh_noise=false and temperature=0.
+# 0 rounds of extra cost when self_distill=false, which is the default.
+self_distill: false         # master switch
+distill_lambda: 1.0         # weight on the added ce term
+distill_teacher_rounds: 8   # T, the teacher's nfe (direct mode: 8)
+distill_student_rounds: 1   # S, the student's nfe budget (direct mode: 1)
+distill_threshold: 0.9      # commit threshold for both rollouts
+distill_depth_sampling: false  # progressive mode: start at a random depth r < S
+distill_teacher_ema: true   # teacher takes the ema weights (what eval measures)
+# iterated distillation: refresh the frozen teacher every N steps instead of
+# pinning it. within a window the target is fixed, which is what keeps the
+# constant map expensive; across windows the teacher tracks the student and the
+# compression compounds. 0 = never refresh = the pinned-teacher arm, unchanged.
+# below ~1k steps the target is effectively live and collapses (measured: a live
+# target reached entropy 0.000 in 1250 steps); above ~20k the teacher is stale.
+distill_teacher_refresh: 0  # steps between refreshes; 0 = off
+distill_refresh_ema: true   # refresh from the ema shadow rather than raw weights
+# hold the distill term off until the map is worth distilling. with no teacher
+# checkpoint the teacher IS the student, so before this gate the target is a
+# near-random map's k-round output. 0 = on from step 0, unchanged.
+distill_start_step: 0       # delay before the distill term contributes
+distill_warmup_steps: 0     # linear ramp of its weight after the delay
+# soft distillation targets: match softmax(T(x_last)/tau), the teacher's LAST
+# map application, instead of the one-hot token it committed. hard ce is
+# mode-seeking, which is what costs entropy (the direct arm goes 247.1 @ 4.115 ->
+# 112.0 @ 3.950) and compounds across teacher refreshes. false = hard ce,
+# unchanged. distill_temp is the dial: tau -> 0 recovers the hard target exactly,
+# tau > 1 flattens it and hands the student the teacher's runners-up.
+distill_soft: false         # true = tempered-softmax target instead of argmax
+distill_temp: 1.0           # tau, only used when distill_soft=true
+# how the teacher builds the states the student is supervised on. 'commit' is the
+# sampler's rollout (argmax, freeze, dense elsewhere), so deeper states carry
+# hard committed context. 'remap' is the dense ladder X <- softmax(T(X)) with
+# nothing committed and nothing frozen, so the depths differ only by how many map
+# applications they have seen and every valid cell is supervised. the pair
+# isolates whether committed context is what buys the nfe compression.
+distill_chain: commit       # commit | remap
+# depths of the teacher chain at which to supervise the student, all against the
+# SAME teacher final answer. null = [0] = the pure one-shot arm, unchanged.
+distill_depths: null        # e.g. [0,1,2,3] to distil every intermediate state
+distill_depth_mode: one     # all stacks every depth (grad batch len(depths)*B);
+                            # one keeps a random listed depth per row
+distill_teacher_path: null  # pin the teacher to a fixed ckpt. required for any
+                            # run that can resume: lightning restores the student
+                            # before on_train_start, so building from the live
+                            # backbone re-anchors the teacher to the student
+
+# trajectory curriculum: the version that rides along with normal training, with
+# no teacher module at all. one chain per step, every row supervised at its OWN
+# depth, matched to that chain's own commit-time decisions (always the final
+# answer, never another intermediate). the target is a strictly more-refined
+# estimate than the input, which is what keeps deep -> shallow distillation from
+# being degenerate self-agreement. mutually exclusive with self_distill and with
+# the ril arms, whose rollout supervision it subsumes via traj_data_lambda.
+distill_traj: false         # master switch
+distill_traj_lambda: 0.5    # weight on the self-consistency ce
+distill_traj_rounds: 8      # N, chain depth
+distill_traj_hard: false    # match final ids instead of commit-time distributions
+traj_fresh_noise: true      # renoise un-committed cells between rounds. false
+                            # keeps the coupled draw so the ot pairing to x0
+                            # survives the rollout, which is what makes map_ce
+                            # well posed at un-committed cells
+distill_traj_commit: conf   # chain commit rule: conf (on-policy) | oracle (rank
+                            # cells by the map's prob ON x0, rilD's rule, so the
+                            # retained context is correct by construction).
+                            # oracle needs a real x0 pairing so it applies only
+                            # to coupled rows; free-noise rows fall back to conf
+distill_traj_commit_token: x1  # token placed in an oracle-committed cell: x1|argmax
+distill_traj_depths: null   # explicit depths to supervise, e.g. [0,1,2,3].
+                            # null uses every depth 0..rounds-1
+distill_traj_depth_mode: one  # all stacks every listed depth (grad batch
+                            # len(depths)*B, rilD's depths=all); one keeps a
+                            # single random listed depth per row (batch stays B)
+traj_data_lambda: 0.0       # ce against x0 at the same states (ril's own loss)
+# curriculum: fraction of rows drawn from INDEPENDENT noise (the inference
+# distribution) instead of ot-coupled to x0. those rows get no data ce, so they
+# cannot collapse to the unigram the way ril's map_ce does on unconditional lm1b.
+distill_traj_start_step: 0  # hold the consistency term off until the map is
+                            # coherent. from scratch this MUST be nonzero: a
+                            # near-random map pulled toward agreeing with its
+                            # own noise is the constant-map attractor with
+                            # nothing to hold it. ~100k on lm1b
+distill_traj_warmup_steps: 0  # linear ramp of the weight after the gate
+distill_mix_start_step: 0   # when independent-noise rows start mixing in
+distill_mix_warmup_steps: 0 # linear ramp length
+distill_mix_final: 0.5      # final independent fraction; must be < 1 if
+                            # traj_data_lambda > 0, else nothing anchors to data
+distill_rollout_rep_pen: 0.0  # 0 = OFF, exactly today's behaviour. within-
+                            # sequence repetition penalty applied INSIDE the
+                            # teacher's commit rollout: each token's prob is
+                            # divided by (1 + times already committed in that
+                            # sequence)^lambda before both the commit ranking
+                            # and the decode. same operator as
+                            # sampling.repetition_penalty, moved from decode
+                            # time into the rollout that builds the supervised
+                            # states. commit chain only; the remap chain never
+                            # freezes anything so there is nothing to count.
+                            # rationale: the commit arm's entropy deficit is
+                            # function-word over-emission, measured on its own
+                            # samples (uniq/seq 66.8 vs 71.0 noncommit and 93.3
+                            # real; `the` 10.1% vs 4.6% real at NFE 8). the
+                            # teacher commits by confidence order at temp 0, so
+                            # function words freeze first and become the context
+                            # every deeper depth is supervised on. this demotes
+                            # them in that ordering. at decode time the same
+                            # operator trades ~60-80 gen_ppl per nat against
+                            # temperature's ~450 (tab:decode-frontier).
+
+# ── Decode ───────────────────────────────────────────────────────────
+suppress_pad_logit: true    # never emit PAD as a content token

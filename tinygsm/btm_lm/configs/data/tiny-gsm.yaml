@@ -1,0 +1,14 @@
+train: tiny_gsm
+valid: tiny_gsm
+tokenizer_name_or_path: HuggingFaceTB/SmolLM-135M
+cache_dir: ${oc.env:PWD}/data/cache
+wrap: False
+streaming: False
+insert_train_eos: True
+insert_valid_eos: True
+separator: '\n'
+train_on_prompt: False
+train_on_pad: True
+val_ratio: 0.01
+val_seed: 42
+filter_too_long: True

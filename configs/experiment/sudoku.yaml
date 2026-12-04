@@ -1,0 +1,35 @@
+# @package _global_
+defaults:
+  - override /data: sudoku
+  - override /model: mini
+  - override /lr_scheduler: cosine_decay_warmup
+  - override /callbacks: [latest, best_solve_acc, lr_monitor]
+
+loader:
+  global_batch_size: 256
+  batch_size: 64
+  eval_batch_size: 64
+sampling:
+  eval_rounds: [4]
+  refinement_threshold: 0.9
+  refinement_fresh_noise: true
+  repetition_penalty: 0.0
+  quality_refinement: true
+eval:
+  select_rounds: 4
+  rounds: [4, 16]
+  batch_size: 512
+trainer:
+  val_check_interval: 2000
+  limit_val_batches: 500
+  check_val_every_n_epoch: null
+algo:
+  clean_context_zero_p: 0.0
+  anchor_t_min: 0.69
+  anchor_t_min_ctx: null
+  fast_jvp_attn: false
+  consistency_loss: ce
+  time_reparam: true
+  quality_start_step: 0
+  quality_warmup_steps: 0
+  ril_oracle: true

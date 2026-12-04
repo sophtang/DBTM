@@ -1,0 +1,22 @@
+This repository includes code adapted from the following projects.
+
+FLM / FMLM (https://github.com/david3684/flm), Apache License 2.0,
+Copyright 2025 Subham Sekhar Sahoo.
+  dbtm/backbone.py (DiT layers), dbtm/data.py, dbtm/ema.py, dbtm/metrics.py,
+  dbtm/schedulers.py. Modified: reduced to the components used here.
+  tinygsm/flm/ and ablations/flm/ are vendored snapshots. Each includes its
+  Apache-2.0 license. The retained code supports TinyGSM and the ablation recipes.
+
+Terminal Velocity Matching (https://github.com/lumalabs/tvm), Creative Commons
+Attribution-NonCommercial-ShareAlike 4.0 International (dbtm/jvp_sdpa/LICENSE).
+  dbtm/jvp_sdpa/. Modified: softcap support in the forward and backward
+  kernels; unused kernels and tests removed. TVM in turn adapts
+  min-sCM (https://github.com/Ryu1845/min-sCM) and FlashAttention
+  (https://github.com/Dao-AILab/flash-attention, BSD 3-Clause).
+
+alicommit-malp/sudoku (https://github.com/alicommit-malp/sudoku).
+  dbtm/sudoku.py (backtracking fill and unique-solution cell removal).
+  Modified: per-puzzle seeding, parallel generation, dedup, tokenization.
+
+The ablations/ research snapshot includes FLM code under ablations/flm/LICENSE
+and adapted TVM attention kernels under ablations/btm_lm/jvp_sdpa/LICENSE.

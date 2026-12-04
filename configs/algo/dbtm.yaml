@@ -1,0 +1,50 @@
+noise_scale: 1.0
+t_min: 0.0
+t_max: 1.0
+clean_context_zero_p: 0.25
+boundary_lambda: 1.0
+anchor_lambda: 1.0
+anchor_t_min: 0.75
+anchor_t_min_ctx: 0.0
+anchor_ctx_min_frac: 0.05
+ot_coupling: true
+consistency_dt: 1.0
+consistency_loss: adaptive
+time_reparam: false
+transport_adaptive_p: 0.5
+adaptive_c: 1.0
+learned_weighting: true
+suppress_pad_logit: true
+fast_jvp_attn: true
+
+self_distill: false
+distill_lambda: 1.0
+distill_teacher_rounds: 4
+distill_threshold: 0.9
+distill_max_rows: 8
+distill_teacher_ema: true
+distill_teacher_refresh: 5000
+distill_refresh_ema: true
+# Block adjacent duplicate tokens in the distillation teacher rollout.
+distill_teacher_twin: true
+distill_start_step: 2500
+distill_warmup_steps: 50000
+distill_teacher_reppen: 1.0
+distill_teacher_target_reppen: false
+distill_soft: true
+distill_temp: 0.7
+distill_depths: null
+distill_depth_mode: one
+
+quality_lambda: 1.0
+quality_reweight: true
+quality_start_step: 10000
+quality_warmup_steps: 10000
+predictor_head_dim: 256
+predictor_n_heads: 4
+predictor_head_blocks: 2
+
+ril_oracle: false
+ril_lambda: 1.0
+ril_rounds: 4
+ril_threshold: 0.9
